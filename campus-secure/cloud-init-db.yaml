@@ -1,0 +1,28 @@
+#cloud-config
+# Zona Database: MariaDB pada port 3306 dengan data dummy.
+package_update: true
+packages:
+  - mariadb-server
+  - nmap
+write_files:
+  - path: /usr/local/bin/campus-test
+    permissions: '0755'
+    encoding: b64
+    content: __TESTS_B64__
+  - path: /opt/campus/init.sql
+    content: |
+      CREATE DATABASE IF NOT EXISTS akademik;
+      CREATE TABLE IF NOT EXISTS akademik.mahasiswa (
+        id INT PRIMARY KEY,
+        nama VARCHAR(50),
+        nim VARCHAR(15)
+      );
+      INSERT IGNORE INTO akademik.mahasiswa VALUES
+        (1, 'Mahasiswa Dummy A', '2026000001'),
+        (2, 'Mahasiswa Dummy B', '2026000002');
+runcmd:
+  # Dengarkan di semua interface; akses dibatasi oleh NSG (hanya subnet App ke 3306).
+  - sed -i 's/^bind-address.*/bind-address = 0.0.0.0/' /etc/mysql/mariadb.conf.d/50-server.cnf
+  - systemctl enable mariadb
+  - systemctl restart mariadb
+  - mysql < /opt/campus/init.sql

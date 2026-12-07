@@ -1,0 +1,11 @@
+#cloud-config
+# VM uji untuk zona Admin, Student, Teacher.
+package_update: true
+packages:
+  - nmap
+  - curl
+write_files:
+  - path: /usr/local/bin/campus-test
+    permissions: '0755'
+    encoding: b64
+    content: __TESTS_B64__

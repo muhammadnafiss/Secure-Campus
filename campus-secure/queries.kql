@@ -1,0 +1,141 @@
+// =============================================================================
+// KQL untuk dashboard monitoring - Secure Campus Cloud Network
+// Jalankan di: Log Analytics workspace "campus-law" > Logs.
+// Sumber utama: VNet flow log + Traffic Analytics (tabel NTANetAnalytics).
+// Data muncul 10-30 menit setelah trafik terjadi.
+// CATATAN: nama kolom bisa sedikit berbeda antar versi. Jika ada error "failed to
+// resolve", buka tab Schema tabel NTANetAnalytics dan sesuaikan nama kolomnya.
+// Terverifikasi dari data: FlowStatus = 'Allowed' / 'Denied'; FlowDirection = 'Inbound' / 'Outbound'.
+// Trafik dari internet: SrcIp kosong, IP sumber ada di SrcPublicIps (format "IP|1|0|0|0|0|0"), jadi
+// query memakai kolom Src hasil gabungan keduanya. Satu koneksi internal tercatat dua kali
+// (Outbound di sisi sumber, Inbound di sisi tujuan).
+// =============================================================================
+
+// ---- Q1. Network traffic: volume trafik per 10 menit (KB) ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| summarize TotalKB = round((sum(BytesSrcToDest) + sum(BytesDestToSrc)) / 1024.0, 1) by bin(TimeGenerated, 10m)
+| render timechart
+
+// ---- Q2. Allowed vs Denied per 10 menit ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowStatus in ('Allowed', 'Denied')
+| summarize Flows = count() by bin(TimeGenerated, 10m), FlowStatus
+| render timechart
+
+// ---- Q3. Allowed connections: siapa ke mana, port berapa ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowStatus == 'Allowed'
+| extend Src = iff(isnotempty(SrcIp), SrcIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, SrcPublicIps)),
+         Dst = iff(isnotempty(DestIp), DestIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, DestPublicIps))
+| summarize Flows = count() by Src, Dst, DestPort, L4Protocol, FlowDirection
+| order by Flows desc
+| take 50
+
+// ---- Q4. Denied connections: pasangan sumber-tujuan-port yang ditolak ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowStatus == 'Denied'
+| extend Src = iff(isnotempty(SrcIp), SrcIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, SrcPublicIps)),
+         Dst = iff(isnotempty(DestIp), DestIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, DestPublicIps))
+| summarize Denied = count(), Country = take_any(Country) by Src, Dst, DestPort, FlowDirection
+| order by Denied desc
+| take 50
+
+// ---- Q5. Failed connections: ditolak, per port tujuan ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowStatus == 'Denied'
+| summarize Failed = count() by Port = tostring(DestPort)
+| order by Failed desc
+| take 15
+| render barchart
+
+// ---- Q6. Top source IP (trafik masuk) ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowDirection == 'Inbound'
+| extend Src = iff(isnotempty(SrcIp), SrcIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, SrcPublicIps)),
+         Dst = iff(isnotempty(DestIp), DestIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, DestPublicIps))
+| where isnotempty(Src)
+| summarize Flows = count(), Denied = countif(FlowStatus == 'Denied'), Allowed = countif(FlowStatus == 'Allowed'), Country = take_any(Country) by Src
+| order by Flows desc
+| take 20
+
+// ---- Q7. Source IP dari internet yang ditolak (kandidat scanning) ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowStatus == 'Denied' and FlowDirection == 'Inbound'
+| where FlowType in ('ExternalPublic', 'MaliciousFlow')
+| extend Src = iff(isnotempty(SrcIp), SrcIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, SrcPublicIps)),
+         Dst = iff(isnotempty(DestIp), DestIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, DestPublicIps))
+| where isnotempty(Src)
+| summarize Attempts = count(), Ports = dcount(DestPort), Country = take_any(Country), MaliciousFlows = countif(FlowType == 'MaliciousFlow') by Src
+| order by Attempts desc
+| take 20
+
+// ---- Q8. Security events (1): aturan NSG yang paling banyak cocok (rule counter) ----
+// Fallback jika Traffic Analytics belum terisi. Sumber: diagnostic setting NSG.
+AzureDiagnostics
+| where Category == 'NetworkSecurityGroupRuleCounter'
+| where TimeGenerated > ago(24h)
+| summarize Matches = sum(toint(matchedConnections_d)) by Resource, ruleName_s, direction_s, type_s
+| order by Matches desc
+
+// ---- Q9. Security events (2): sesi Azure Bastion (siapa masuk ke VM mana) ----
+AzureDiagnostics
+| where Category == 'BastionAuditLogs'
+| where TimeGenerated > ago(7d)
+| project TimeGenerated, userName_s, clientIpAddress_s, targetVMIPAddress_s, protocol_s
+| order by TimeGenerated desc
+
+// ---- Q10. Security events (3): perubahan NSG di Activity Log ----
+// Butuh Activity Log langganan dikirim ke workspace (Monitor > Activity log > Export). Jika tidak
+// diizinkan di akun mahasiswa, gunakan Activity log di portal sebagai bukti.
+AzureActivity
+| where TimeGenerated > ago(7d)
+| where OperationNameValue has 'MICROSOFT.NETWORK/NETWORKSECURITYGROUPS'
+| where OperationNameValue has_any ('WRITE', 'DELETE')
+| project TimeGenerated, Caller, OperationNameValue, ActivityStatusValue, ResourceGroup
+| order by TimeGenerated desc
+
+// ---- Q11. Bukti pengujian: trafik internal antar-VM (tanpa sesi internal Bastion) ----
+// Urutkan menurut waktu dan cocokkan dengan jam uji: T10, T11, T12, T16, T16b.
+// Pasangan Allowed+Denied pada satu koneksi = Outbound diizinkan di sumber, Inbound ditolak NSG tujuan.
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowType == 'IntraVNet'
+| where not(ipv4_is_in_range(DestIp, '10.10.250.0/26'))
+| project FlowStartTime, FlowDirection, SrcIp, DestIp, DestPort, FlowStatus
+| order by FlowStartTime asc
+
+// ---- Q12. Bukti "hanya port 443 terbuka": trafik masuk dari internet yang DIIZINKAN, per port ----
+// Semua baris seharusnya DestPort 443. Port lain = temuan yang perlu dianalisis.
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowType in ('ExternalPublic', 'MaliciousFlow') and FlowDirection == 'Inbound' and FlowStatus == 'Allowed'
+| summarize Flows = count() by DestIp, DestPort
+| order by Flows desc
+
+// ---- Q13. Negara asal trafik masuk dari internet yang ditolak ----
+NTANetAnalytics
+| where TimeGenerated > ago(24h)
+| where FlowType in ('ExternalPublic', 'MaliciousFlow') and FlowDirection == 'Inbound' and FlowStatus == 'Denied'
+| summarize Denied = count() by Country
+| order by Denied desc
+| take 10
+| render barchart
+
+// ---- ALERT: >20 koneksi masuk ditolak dari satu IP dalam 10 menit ----
+// CATATAN: ambang 20 per IP belum dikalibrasi dengan data; pada pengamatan awal tiap IP hanya 1-2 flow,
+// jadi alert ini mungkin jarang menyala. Sesuaikan ambang setelah melihat hasil Q7.
+NTANetAnalytics
+| where TimeGenerated > ago(10m)
+| where FlowStatus == 'Denied' and FlowDirection == 'Inbound'
+| extend Src = iff(isnotempty(SrcIp), SrcIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, SrcPublicIps)),
+         Dst = iff(isnotempty(DestIp), DestIp, extract(@"^(\d+\.\d+\.\d+\.\d+)", 1, DestPublicIps))
+| where isnotempty(Src)
+| summarize n = count() by Src
+| where n > 20

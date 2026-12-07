@@ -1,0 +1,29 @@
+#cloud-config
+# Zona App: layanan aplikasi dummy pada port 8080 (python http.server).
+package_update: true
+packages:
+  - nmap
+write_files:
+  - path: /usr/local/bin/campus-test
+    permissions: '0755'
+    encoding: b64
+    content: __TESTS_B64__
+  - path: /opt/campus/index.html
+    content: |
+      <h1>Server Aplikasi Akademik - Universitas XYZ</h1>
+  - path: /etc/systemd/system/campus-app.service
+    content: |
+      [Unit]
+      Description=Campus dummy app (port 8080)
+      After=network.target
+
+      [Service]
+      WorkingDirectory=/opt/campus
+      ExecStart=/usr/bin/python3 -m http.server 8080
+      Restart=always
+
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable --now campus-app.service

@@ -1,0 +1,36 @@
+#cloud-config
+# Zona Web: nginx HTTPS (sertifikat self-signed, hanya untuk lab) pada port 443.
+package_update: true
+packages:
+  - nginx
+  - nmap
+write_files:
+  - path: /usr/local/bin/campus-test
+    permissions: '0755'
+    encoding: b64
+    content: __TESTS_B64__
+  - path: /opt/campus/nginx-site.conf
+    content: |
+      server {
+        listen 443 ssl default_server;
+        server_name _;
+        ssl_certificate /etc/ssl/certs/campus.crt;
+        ssl_certificate_key /etc/ssl/private/campus.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        root /var/www/html;
+        index index.html;
+      }
+  - path: /opt/campus/index.html
+    content: |
+      <!doctype html>
+      <html><head><meta charset="utf-8"><title>Universitas XYZ</title></head>
+      <body>
+        <h1>Website Universitas XYZ</h1>
+        <p>Portal Mahasiswa | Portal Dosen | Pengumuman (halaman lab Secure Campus Cloud Network)</p>
+      </body></html>
+runcmd:
+  - openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout /etc/ssl/private/campus.key -out /etc/ssl/certs/campus.crt -subj "/CN=campus-xyz.local"
+  - cp /opt/campus/nginx-site.conf /etc/nginx/sites-available/default
+  - cp /opt/campus/index.html /var/www/html/index.html
+  - systemctl enable nginx
+  - systemctl restart nginx
